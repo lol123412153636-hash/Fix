@@ -1,0 +1,206 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/assets app/src/main/res/values app/src/main/java/fix/tellyscope
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+                  google()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+                  google()
+                  // The Xposed API is not on the Google mirror
+                  maven { url 'https://api.xposed.info/' }
+              }
+          }
+          rootProject.name = 'TellyscopeFix'
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+
+          android {
+              namespace 'fix.tellyscope'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'fix.tellyscope'
+                  minSdk 24
+                  targetSdk 35
+                  versionCode 2
+                  versionName '1.1'
+              }
+          }
+
+          dependencies {
+              compileOnly 'de.robv.android.xposed:api:82'
+          }
+
+          android {
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Tellyscope Fix">
+                  <meta-data android:name="xposedmodule" android:value="true" />
+                  <meta-data android:name="xposeddescription" android:value="Skips Tellyscope's welcome screen" />
+                  <meta-data android:name="xposedminversion" android:value="82" />
+                  <meta-data android:name="xposedscope" android:resource="@array/scope" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/arrays.xml <<'EOF'
+          <resources>
+              <string-array name="scope">
+                  <item>app.tellyscope</item>
+              </string-array>
+          </resources>
+          EOF
+
+          cat > app/src/main/assets/xposed_init <<'EOF'
+          fix.tellyscope.Hook
+          EOF
+
+          cat > app/src/main/java/fix/tellyscope/Hook.java <<'EOF'
+          package fix.tellyscope;
+
+          import android.app.Activity;
+          import android.content.res.Configuration;
+          import android.graphics.Color;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.FrameLayout;
+          import android.widget.ProgressBar;
+
+          import java.io.File;
+          import java.lang.ref.WeakReference;
+
+          import de.robv.android.xposed.IXposedHookLoadPackage;
+          import de.robv.android.xposed.XC_MethodHook;
+          import de.robv.android.xposed.XposedBridge;
+          import de.robv.android.xposed.XposedHelpers;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
+
+          public class Hook implements IXposedHookLoadPackage {
+              private static final long TIMEOUT_MS = 8000;
+              private static volatile WeakReference<View> cover = new WeakReference<>(null);
+
+              @Override
+              public void handleLoadPackage(LoadPackageParam lpparam) {
+                  if (!"app.tellyscope".equals(lpparam.packageName)) return;
+
+                  XposedHelpers.findAndHookMethod("app.tellyscope.MainActivity", lpparam.classLoader,
+                          "onCreate", Bundle.class, new XC_MethodHook() {
+                      @Override
+                      protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                          File dir = ((Activity) param.thisObject).getFilesDir();
+                          new File(dir, "welcomed").createNewFile();
+                      }
+
+                      @Override
+                      protected void afterHookedMethod(MethodHookParam param) {
+                          Activity activity = (Activity) param.thisObject;
+                          // Only cover the screen if a TV has been saved before
+                          if (new File(activity.getFilesDir(), "devices.tsv").length() > 0) {
+                              show(activity);
+                          }
+                      }
+                  });
+
+                  // u64.b() returns the selected TV, or null until it has loaded (Tellyscope 0.18.0)
+                  XposedHelpers.findAndHookMethod("u64", lpparam.classLoader, "b", new XC_MethodHook() {
+                      @Override
+                      protected void afterHookedMethod(MethodHookParam param) {
+                          if (param.getResult() == null) return;
+                          final View view = cover.get();
+                          if (view == null) return;
+                          cover = new WeakReference<>(null);
+                          XposedBridge.log("TellyscopeFix: saved TV loaded, showing app");
+                          // Short delay so the home screen is drawn first
+                          view.postDelayed(() -> remove(view), 150);
+                      }
+                  });
+              }
+
+              private static void show(Activity activity) {
+                  boolean dark = (activity.getResources().getConfiguration().uiMode
+                          & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+                  int color = dark ? Color.BLACK : Color.WHITE;
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      color = activity.getColor(dark
+                              ? android.R.color.system_neutral1_900
+                              : android.R.color.system_neutral1_10);
+                  }
+
+                  FrameLayout view = new FrameLayout(activity);
+                  view.setBackgroundColor(color);
+                  view.setClickable(true);
+                  view.addView(new ProgressBar(activity), new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.CENTER));
+                  activity.addContentView(view, new ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  cover = new WeakReference<>(view);
+                  // Never leave the app covered if the TV does not load
+                  view.postDelayed(() -> remove(view), TIMEOUT_MS);
+                  XposedBridge.log("TellyscopeFix: covering startup screen");
+              }
+
+              private static void remove(View view) {
+                  ViewGroup parent = (ViewGroup) view.getParent();
+                  if (parent != null) parent.removeView(view);
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # Dependencies come from the Google mirror set in settings.gradle
+      - run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TellyscopeFix-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
