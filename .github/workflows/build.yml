@@ -1,0 +1,265 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/assets app/src/main/res/values app/src/main/java/fix/tellyscope
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+                  google()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+                  google()
+                  // The Xposed API is not on the Google mirror
+                  maven { url 'https://api.xposed.info/' }
+              }
+          }
+          rootProject.name = 'TellyscopeFix'
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+
+          android {
+              namespace 'fix.tellyscope'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'fix.tellyscope'
+                  minSdk 24
+                  targetSdk 35
+                  versionCode 4
+                  versionName '1.3'
+              }
+          }
+
+          dependencies {
+              compileOnly 'de.robv.android.xposed:api:82'
+          }
+
+          android {
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Tellyscope Fix">
+                  <meta-data android:name="xposedmodule" android:value="true" />
+                  <meta-data android:name="xposeddescription" android:value="Skips Tellyscope's welcome screen" />
+                  <meta-data android:name="xposedminversion" android:value="82" />
+                  <meta-data android:name="xposedscope" android:resource="@array/scope" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/arrays.xml <<'EOF'
+          <resources>
+              <string-array name="scope">
+                  <item>app.tellyscope</item>
+              </string-array>
+          </resources>
+          EOF
+
+          cat > app/src/main/assets/xposed_init <<'EOF'
+          fix.tellyscope.Hook
+          EOF
+
+          cat > app/src/main/java/fix/tellyscope/Hook.java <<'EOF'
+          package fix.tellyscope;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.os.SystemClock;
+
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileReader;
+          import java.util.Collections;
+          import java.util.List;
+          import java.util.Set;
+          import java.util.WeakHashMap;
+
+          import de.robv.android.xposed.IXposedHookLoadPackage;
+          import de.robv.android.xposed.XC_MethodHook;
+          import de.robv.android.xposed.XposedBridge;
+          import de.robv.android.xposed.XposedHelpers;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
+
+          /** Shows the saved TV straight away. Class names are from Tellyscope 0.18.0. */
+          public class Hook implements IXposedHookLoadPackage {
+              private static final long GIVE_UP_MS = 10000;
+
+              private ClassLoader loader;
+              private File filesDir;
+              private long startedAt;
+              private Object savedTv;
+              private boolean realTvSeen;
+              private boolean logged;
+              private final ThreadLocal<Boolean> drawing = new ThreadLocal<>();
+
+              @Override
+              public void handleLoadPackage(LoadPackageParam lpparam) {
+                  if (!"app.tellyscope".equals(lpparam.packageName)) return;
+                  loader = lpparam.classLoader;
+
+                  XposedHelpers.findAndHookMethod("app.tellyscope.MainActivity", loader,
+                          "onCreate", Bundle.class, new XC_MethodHook() {
+                      @Override
+                      protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                          filesDir = ((Activity) param.thisObject).getFilesDir();
+                          startedAt = SystemClock.elapsedRealtime();
+                          new File(filesDir, "welcomed").createNewFile();
+                      }
+                  });
+
+                  // Skip the 1 second wait before the first load (kw3 = loop, t0.G = delay)
+                  final Set<Object> started = Collections.newSetFromMap(new WeakHashMap<>());
+                  XposedHelpers.findAndHookMethod("t0", loader, "G", long.class, "bd0",
+                          new XC_MethodHook() {
+                      @Override
+                      protected void beforeHookedMethod(MethodHookParam param) {
+                          Object caller = param.args[1];
+                          if (caller != null && "kw3".equals(caller.getClass().getName())
+                                  && started.add(caller)) {
+                              param.args[0] = 1L;
+                          }
+                      }
+                  });
+
+                  // qd1.v draws the TV screen. Only substitute the saved TV while it is drawing,
+                  // so the app's own loading logic still sees the real state.
+                  XposedHelpers.findAndHookMethod("qd1", loader, "v", "ow3", "x91", int.class,
+                          new XC_MethodHook() {
+                      @Override
+                      protected void beforeHookedMethod(MethodHookParam param) {
+                          drawing.set(true);
+                      }
+
+                      @Override
+                      protected void afterHookedMethod(MethodHookParam param) {
+                          drawing.set(false);
+                      }
+                  });
+
+                  // u64.b() returns the selected TV, or null while it is loading
+                  XposedHelpers.findAndHookMethod("u64", loader, "b", new XC_MethodHook() {
+                      @Override
+                      protected void afterHookedMethod(MethodHookParam param) {
+                          if (realTvSeen) return;
+                          long waited = SystemClock.elapsedRealtime() - startedAt;
+                          if (param.getResult() != null) {
+                              realTvSeen = true;
+                              XposedBridge.log("TellyscopeFix: app loaded the TV after " + waited + " ms");
+                              return;
+                          }
+                          if (!Boolean.TRUE.equals(drawing.get()) || waited > GIVE_UP_MS) return;
+
+                          Object tv = savedTv(param.thisObject);
+                          if (tv == null) return;
+                          param.setResult(tv);
+                          if (!logged) {
+                              logged = true;
+                              XposedBridge.log("TellyscopeFix: showing saved TV after " + waited + " ms");
+                          }
+                      }
+                  });
+              }
+
+              private Object savedTv(Object state) {
+                  // Use the app's own list if it is already there
+                  List<?> list = (List<?>) XposedHelpers.getObjectField(state, "b");
+                  if (!list.isEmpty()) return list.get(0);
+                  if (savedTv != null) return savedTv;
+
+                  try (BufferedReader reader = new BufferedReader(
+                          new FileReader(new File(filesDir, "devices.tsv")))) {
+                      Class<?> parser = XposedHelpers.findClass("vn0", loader);
+                      Object newest = null;
+                      long newestSeen = -1;
+                      String line;
+                      while ((line = reader.readLine()) != null) {
+                          Object entry = XposedHelpers.callStaticMethod(parser, "c", line);
+                          if (entry == null) continue;
+                          Long seen = (Long) XposedHelpers.getObjectField(entry, "i");
+                          long value = seen == null ? 0 : seen;
+                          if (value > newestSeen) {
+                              newest = entry;
+                              newestSeen = value;
+                          }
+                      }
+                      if (newest != null) savedTv = build(newest);
+                  } catch (Throwable t) {
+                      XposedBridge.log(t);
+                  }
+                  return savedTv;
+              }
+
+              private Object build(Object entry) throws Exception {
+                  String id = (String) XposedHelpers.getObjectField(entry, "a");
+
+                  Object address = XposedHelpers.findConstructorExact(
+                          XposedHelpers.findClass("i83", loader),
+                          String.class, int.class, "k83", String.class, String.class)
+                          .newInstance(id,
+                                  XposedHelpers.getIntField(entry, "b"),
+                                  XposedHelpers.getObjectField(entry, "c"),
+                                  XposedHelpers.getObjectField(entry, "d"),
+                                  null);
+
+                  Object waiting = XposedHelpers.getStaticObjectField(
+                          XposedHelpers.findClass("tn0", loader), "Y");
+
+                  return XposedHelpers.findConstructorExact(
+                          XposedHelpers.findClass("dl0", loader),
+                          String.class, "i83", "tn0", String.class, String.class, String.class,
+                          Long.class, String.class, String.class, "xp1", Long.class, String.class)
+                          .newInstance(id, address, waiting,
+                                  XposedHelpers.getObjectField(entry, "d"),
+                                  XposedHelpers.getObjectField(entry, "e"),
+                                  null, null, null, null, null, null, null);
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # Dependencies come from the Google mirror set in settings.gradle
+      - run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TellyscopeFix-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
